@@ -181,9 +181,59 @@ def flat_namespace_tool_name(namespace: str, name: str) -> str:
     return f"{namespace}{_NAMESPACE_TOOL_SEPARATOR}{name}"
 
 
+def _mcp_tool_entries(tool: object) -> list[tuple[str, dict[str, Any] | None]]:
+    """Collect declared names from a Responses ``type: mcp`` tool.
+
+    Codex / ChatGPT ``/v1/responses`` tools are often MCP servers, not
+    ``FunctionTool`` / ``NamespaceTool``. Their names live in
+    ``allowed_tools`` (and occasionally a top-level ``name``). Returning
+    those names lets orphan-DSML recovery validate ``exec`` / MCP invokes
+    instead of treating ``allowed_tool_names is None`` as "skip recovery".
+    """
+    tool_type = tool.get("type") if isinstance(tool, dict) else getattr(tool, "type", None)
+    if tool_type != "mcp":
+        return []
+
+    names: list[str] = []
+    top_name = tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None)
+    if isinstance(top_name, str) and top_name:
+        names.append(top_name)
+
+    allowed = (
+        tool.get("allowed_tools")
+        if isinstance(tool, dict)
+        else getattr(tool, "allowed_tools", None)
+    )
+    if isinstance(allowed, list):
+        for item in allowed:
+            if isinstance(item, str) and item:
+                names.append(item)
+                continue
+            item_name = (
+                item.get("name")
+                if isinstance(item, dict)
+                else getattr(item, "name", None)
+            )
+            if isinstance(item_name, str) and item_name:
+                names.append(item_name)
+    elif allowed is not None:
+        tool_names = (
+            allowed.get("tool_names")
+            if isinstance(allowed, dict)
+            else getattr(allowed, "tool_names", None)
+        )
+        if isinstance(tool_names, list):
+            names.extend(name for name in tool_names if isinstance(name, str) and name)
+
+    return [(name, None) for name in names]
+
+
 def iter_response_function_tool_info(
     tool: ResponsesTool,
 ) -> list[tuple[str, dict[str, Any] | None]]:
+    mcp_entries = _mcp_tool_entries(tool)
+    if mcp_entries:
+        return mcp_entries
     if isinstance(tool, FunctionTool):
         return [(tool.name, tool.parameters)]
     if not isinstance(tool, NamespaceTool):
@@ -295,6 +345,10 @@ def collect_tool_names(tools: list[Tool] | None) -> frozenset[str]:
         return frozenset()
     names: set[str] = set()
     for tool in tools:
+        mcp_entries = _mcp_tool_entries(tool)
+        if mcp_entries:
+            names.update(name for name, _ in mcp_entries)
+            continue
         if isinstance(tool, (FunctionTool, NamespaceTool)):
             for name, _ in iter_response_function_tool_info(tool):
                 names.add(name)
@@ -314,7 +368,7 @@ def find_tool_name(
     if not tools:
         return False
     for tool in tools:
-        if isinstance(tool, (FunctionTool, NamespaceTool)):
+        if _mcp_tool_entries(tool) or isinstance(tool, (FunctionTool, NamespaceTool)):
             for name, _ in iter_response_function_tool_info(tool):
                 if name == tool_name:
                     return True

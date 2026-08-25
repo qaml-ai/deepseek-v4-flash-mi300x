@@ -453,6 +453,7 @@ def _load_collect_tool_names():
     wanted = {
         "_NAMESPACE_TOOL_SEPARATOR",
         "flat_namespace_tool_name",
+        "_mcp_tool_entries",
         "iter_response_function_tool_info",
         "_is_function_tool",
         "_extract_tool_info",

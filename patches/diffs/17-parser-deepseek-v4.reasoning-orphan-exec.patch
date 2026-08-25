@@ -1,0 +1,276 @@
+--- a/vllm/parser/deepseek_v4.py
++++ b/vllm/parser/deepseek_v4.py
+@@ -177,13 +177,21 @@
+             ),
+             # Orphan invoke: at long context the model may omit the
+             # <｜DSML｜tool_calls> wrapper and emit the invoke directly.
+-            # The invoke marker has no dedicated special token, so hold
+-            # events and validate the parsed name before committing.
++            # Keep the candidate provisional through the closing invoke
++            # marker so a truncated name cannot become an empty call.
+             # Only names the request declared are accepted.
+             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
+-                validate_tool_name=True,
++                provisional_tool_call=True,
++            ),
++            # Same recovery from prompt-opened reasoning. Codex /v1/responses
++            # thinking turns often omit both </think> and the wrapper. Close
++            # reasoning, then hold and validate the complete invoke.
++            (ParserState.REASONING, "INVOKE_PREFIX"): Transition(
++                ParserState.TOOL_NAME,
++                (EventType.REASONING_END, EventType.TOOL_CALL_START),
++                provisional_tool_call=True,
+             ),
+             # V3.2-style function_calls wrapper is foreign to V4: pass
+             # it and its contents through as plain content
+@@ -213,6 +221,7 @@
+             (ParserState.TOOL_ARGS, "INVOKE_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+                 (EventType.TOOL_CALL_END,),
++                commit_provisional_tool_call=True,
+             ),
+             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                 ParserState.CONTENT,
+--- a/vllm/parser/engine/parser_engine_config.py
++++ b/vllm/parser/engine/parser_engine_config.py
+@@ -48,6 +48,12 @@
+     # recovery transitions whose trigger marker has no dedicated special
+     # token, so prose quoting the marker is not misparsed as a tool call.
+     validate_tool_name: bool = False
++    # Hold the entire recovered invoke until the closing marker. Used by
++    # DeepSeek V4 reasoning/content orphan recovery so a truncated
++    # ``invoke name="exec">`` cannot become an empty structured call.
++    provisional_tool_call: bool = False
++    # Commit a buffered provisional invoke at this transition.
++    commit_provisional_tool_call: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -206,6 +206,7 @@
+         self._held_name: list[str] = []
+         self._held_prior_state: ParserState = self.state
+         self._held_prior_tool_index: int = -1
++        self._hold_until_invoke_end = False
+ 
+     def feed(
+         self,
+@@ -350,9 +351,22 @@
+                 events = self._abort_hold("".join(self._held_raw))
+                 events.extend(self._on_terminal(terminal, value))
+                 return events
++            if (
++                self._hold_active
++                and self._hold_until_invoke_end
++                and self.state == ParserState.TOOL_ARGS
++            ):
++                # DSML parameter closers are terminals without transitions.
++                # They still belong to the provisional invoke.
++                return self._emit_for_state(value)
+             return self._emit_for_state(value)
+ 
++        # A reasoning adapter normally forwards tool syntax as content. A
++        # provisional invoke is the exception: parse it through its closing
++        # marker first, then promote the complete raw block to the tool pass.
+         if self.skip_tool_parsing and terminal in self._tool_terminals:
++            if self._hold_active or transition.provisional_tool_call:
++                return self._apply_transition(transition, value)
+             if self.state == ParserState.MESSAGE_HEADER:
+                 self.state = ParserState.CONTENT
+                 self._message_header_buffer = ""
+@@ -407,6 +421,13 @@
+                 )
+             )
+             return []
++        if self._hold_active and self._hold_until_invoke_end:
++            self._held_raw.append(text)
++            self._held_events.extend(self._emit_for_state_now(text))
++            return []
++        return self._emit_for_state_now(text)
++
++    def _emit_for_state_now(self, text: str) -> list[SemanticEvent]:
+         if self.state == ParserState.MESSAGE_HEADER:
+             self._message_header_buffer += text
+             return []
+@@ -455,7 +476,7 @@
+     ) -> list[SemanticEvent]:
+         if self._hold_active:
+             return self._resolve_hold(transition, value)
+-        if transition.validate_tool_name:
++        if transition.provisional_tool_call or transition.validate_tool_name:
+             if self.suppress_tool_calls or self.allowed_tool_names is None:
+                 # Recovery could never be accepted for this request, so
+                 # the trigger text stays plain content and nothing is
+@@ -483,6 +504,7 @@
+         self._held_prior_state = prior_state
+         self._held_prior_tool_index = prior_tool_index
+         self._hold_active = True
++        self._hold_until_invoke_end = transition.provisional_tool_call
+         self._recovered_tool_call = True
+         return []
+ 
+@@ -491,7 +513,9 @@
+         transition: Transition,
+         value: str,
+     ) -> list[SemanticEvent]:
+-        """End the hold window at the name-completing transition."""
++        if self._hold_until_invoke_end:
++            return self._advance_provisional_hold(transition, value)
++        # Name-only hold used by V3.2 CONTENT recovery.
+         name = "".join(self._held_name)
+         allowed = self.allowed_tool_names
+         if allowed is not None and name in allowed:
+@@ -501,16 +525,67 @@
+             return events
+         return self._abort_hold("".join(self._held_raw) + value)
+ 
++    def _advance_provisional_hold(
++        self,
++        transition: Transition,
++        value: str,
++    ) -> list[SemanticEvent]:
++        self._held_raw.append(value)
++        raw = "".join(self._held_raw)
++
++        if self.state == ParserState.TOOL_NAME:
++            name = "".join(self._held_name)
++            allowed = self.allowed_tool_names
++            if allowed is None or name not in allowed:
++                return self._abort_hold(raw)
++            self._held_events.extend(self._run_transition(transition, value))
++            return []
++
++        if self.state == ParserState.TOOL_ARGS:
++            if not transition.commit_provisional_tool_call:
++                return self._abort_hold(raw)
++            if self.skip_tool_parsing:
++                prior_state = self._held_prior_state
++                prior_tool_index = self._held_prior_tool_index
++                self.state = ParserState.CONTENT
++                self.tool_index = prior_tool_index
++                self._reset_args_state()
++                self._clear_hold()
++                events: list[SemanticEvent] = []
++                if prior_state == ParserState.REASONING:
++                    events.append(
++                        SemanticEvent(
++                            EventType.REASONING_END,
++                            tool_index=prior_tool_index,
++                        )
++                    )
++                events.append(
++                    SemanticEvent(
++                        EventType.TEXT_CHUNK,
++                        value=raw,
++                        tool_index=prior_tool_index,
++                    )
++                )
++                return events
++            self._held_events.extend(self._run_transition(transition, value))
++            events = self._held_events
++            self._clear_hold()
++            return events
++
++        return self._abort_hold(raw)
++
+     def _abort_hold(self, raw: str) -> list[SemanticEvent]:
+         """Discard held events and re-emit the raw text as content."""
+         self.state = self._held_prior_state
+         self.tool_index = self._held_prior_tool_index
+         self._recovered_tool_call = self._held_prior_state in self._TOOL_STATES
++        self._reset_args_state()
+         self._clear_hold()
+-        return self._emit_for_state(raw)
++        return self._emit_for_state_now(raw)
+ 
+     def _clear_hold(self) -> None:
+         self._hold_active = False
++        self._hold_until_invoke_end = False
+         self._held_events = []
+         self._held_raw = []
+         self._held_name = []
+--- a/vllm/tool_parsers/utils.py
++++ b/vllm/tool_parsers/utils.py
+@@ -181,9 +181,59 @@
+     return f"{namespace}{_NAMESPACE_TOOL_SEPARATOR}{name}"
+ 
+ 
++def _mcp_tool_entries(tool: object) -> list[tuple[str, dict[str, Any] | None]]:
++    """Collect declared names from a Responses ``type: mcp`` tool.
++
++    Codex / ChatGPT ``/v1/responses`` tools are often MCP servers, not
++    ``FunctionTool`` / ``NamespaceTool``. Their names live in
++    ``allowed_tools`` (and occasionally a top-level ``name``). Returning
++    those names lets orphan-DSML recovery validate ``exec`` / MCP invokes
++    instead of treating ``allowed_tool_names is None`` as "skip recovery".
++    """
++    tool_type = tool.get("type") if isinstance(tool, dict) else getattr(tool, "type", None)
++    if tool_type != "mcp":
++        return []
++
++    names: list[str] = []
++    top_name = tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None)
++    if isinstance(top_name, str) and top_name:
++        names.append(top_name)
++
++    allowed = (
++        tool.get("allowed_tools")
++        if isinstance(tool, dict)
++        else getattr(tool, "allowed_tools", None)
++    )
++    if isinstance(allowed, list):
++        for item in allowed:
++            if isinstance(item, str) and item:
++                names.append(item)
++                continue
++            item_name = (
++                item.get("name")
++                if isinstance(item, dict)
++                else getattr(item, "name", None)
++            )
++            if isinstance(item_name, str) and item_name:
++                names.append(item_name)
++    elif allowed is not None:
++        tool_names = (
++            allowed.get("tool_names")
++            if isinstance(allowed, dict)
++            else getattr(allowed, "tool_names", None)
++        )
++        if isinstance(tool_names, list):
++            names.extend(name for name in tool_names if isinstance(name, str) and name)
++
++    return [(name, None) for name in names]
++
++
+ def iter_response_function_tool_info(
+     tool: ResponsesTool,
+ ) -> list[tuple[str, dict[str, Any] | None]]:
++    mcp_entries = _mcp_tool_entries(tool)
++    if mcp_entries:
++        return mcp_entries
+     if isinstance(tool, FunctionTool):
+         return [(tool.name, tool.parameters)]
+     if not isinstance(tool, NamespaceTool):
+@@ -295,6 +345,10 @@
+         return frozenset()
+     names: set[str] = set()
+     for tool in tools:
++        mcp_entries = _mcp_tool_entries(tool)
++        if mcp_entries:
++            names.update(name for name, _ in mcp_entries)
++            continue
+         if isinstance(tool, (FunctionTool, NamespaceTool)):
+             for name, _ in iter_response_function_tool_info(tool):
+                 names.add(name)
+@@ -314,7 +368,7 @@
+     if not tools:
+         return False
+     for tool in tools:
+-        if isinstance(tool, (FunctionTool, NamespaceTool)):
++        if _mcp_tool_entries(tool) or isinstance(tool, (FunctionTool, NamespaceTool)):
+             for name, _ in iter_response_function_tool_info(tool):
+                 if name == tool_name:
+                     return True
