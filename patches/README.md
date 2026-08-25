@@ -64,6 +64,12 @@ AITER overlay. It converts the alternate non-variable-context preshuffle
 pipeline selected by production's `ChunkK=256`, `KVBlockSize=256` combination;
 the earlier overlay covered only the other branch.
 
+`diffs/17-parser-deepseek-v4.reasoning-orphan-exec.patch` is incremental against
+the DSML recovery overlays. It recovers a bare declared invoke from
+prompt-opened reasoning, promotes a complete candidate through the
+`skip_tool_parsing=True` reasoning adapter as one raw block, and includes
+Responses `type: mcp` names so CONTENT orphan recovery is not skipped.
+
 ## Licensing
 
 Overlays derived from vLLM carry vLLM's Apache-2.0 headers. The AITER-derived

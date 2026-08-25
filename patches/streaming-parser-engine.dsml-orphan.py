@@ -206,6 +206,7 @@ class StreamingParserEngine:
         self._held_name: list[str] = []
         self._held_prior_state: ParserState = self.state
         self._held_prior_tool_index: int = -1
+        self._hold_until_invoke_end = False
 
     def feed(
         self,
@@ -350,9 +351,22 @@ class StreamingParserEngine:
                 events = self._abort_hold("".join(self._held_raw))
                 events.extend(self._on_terminal(terminal, value))
                 return events
+            if (
+                self._hold_active
+                and self._hold_until_invoke_end
+                and self.state == ParserState.TOOL_ARGS
+            ):
+                # DSML parameter closers are terminals without transitions.
+                # They still belong to the provisional invoke.
+                return self._emit_for_state(value)
             return self._emit_for_state(value)
 
+        # A reasoning adapter normally forwards tool syntax as content. A
+        # provisional invoke is the exception: parse it through its closing
+        # marker first, then promote the complete raw block to the tool pass.
         if self.skip_tool_parsing and terminal in self._tool_terminals:
+            if self._hold_active or transition.provisional_tool_call:
+                return self._apply_transition(transition, value)
             if self.state == ParserState.MESSAGE_HEADER:
                 self.state = ParserState.CONTENT
                 self._message_header_buffer = ""
@@ -407,6 +421,13 @@ class StreamingParserEngine:
                 )
             )
             return []
+        if self._hold_active and self._hold_until_invoke_end:
+            self._held_raw.append(text)
+            self._held_events.extend(self._emit_for_state_now(text))
+            return []
+        return self._emit_for_state_now(text)
+
+    def _emit_for_state_now(self, text: str) -> list[SemanticEvent]:
         if self.state == ParserState.MESSAGE_HEADER:
             self._message_header_buffer += text
             return []
@@ -455,7 +476,7 @@ class StreamingParserEngine:
     ) -> list[SemanticEvent]:
         if self._hold_active:
             return self._resolve_hold(transition, value)
-        if transition.validate_tool_name:
+        if transition.provisional_tool_call or transition.validate_tool_name:
             if self.suppress_tool_calls or self.allowed_tool_names is None:
                 # Recovery could never be accepted for this request, so
                 # the trigger text stays plain content and nothing is
@@ -483,6 +504,7 @@ class StreamingParserEngine:
         self._held_prior_state = prior_state
         self._held_prior_tool_index = prior_tool_index
         self._hold_active = True
+        self._hold_until_invoke_end = transition.provisional_tool_call
         self._recovered_tool_call = True
         return []
 
@@ -491,7 +513,9 @@ class StreamingParserEngine:
         transition: Transition,
         value: str,
     ) -> list[SemanticEvent]:
-        """End the hold window at the name-completing transition."""
+        if self._hold_until_invoke_end:
+            return self._advance_provisional_hold(transition, value)
+        # Name-only hold used by V3.2 CONTENT recovery.
         name = "".join(self._held_name)
         allowed = self.allowed_tool_names
         if allowed is not None and name in allowed:
@@ -501,16 +525,67 @@ class StreamingParserEngine:
             return events
         return self._abort_hold("".join(self._held_raw) + value)
 
+    def _advance_provisional_hold(
+        self,
+        transition: Transition,
+        value: str,
+    ) -> list[SemanticEvent]:
+        self._held_raw.append(value)
+        raw = "".join(self._held_raw)
+
+        if self.state == ParserState.TOOL_NAME:
+            name = "".join(self._held_name)
+            allowed = self.allowed_tool_names
+            if allowed is None or name not in allowed:
+                return self._abort_hold(raw)
+            self._held_events.extend(self._run_transition(transition, value))
+            return []
+
+        if self.state == ParserState.TOOL_ARGS:
+            if not transition.commit_provisional_tool_call:
+                return self._abort_hold(raw)
+            if self.skip_tool_parsing:
+                prior_state = self._held_prior_state
+                prior_tool_index = self._held_prior_tool_index
+                self.state = ParserState.CONTENT
+                self.tool_index = prior_tool_index
+                self._reset_args_state()
+                self._clear_hold()
+                events: list[SemanticEvent] = []
+                if prior_state == ParserState.REASONING:
+                    events.append(
+                        SemanticEvent(
+                            EventType.REASONING_END,
+                            tool_index=prior_tool_index,
+                        )
+                    )
+                events.append(
+                    SemanticEvent(
+                        EventType.TEXT_CHUNK,
+                        value=raw,
+                        tool_index=prior_tool_index,
+                    )
+                )
+                return events
+            self._held_events.extend(self._run_transition(transition, value))
+            events = self._held_events
+            self._clear_hold()
+            return events
+
+        return self._abort_hold(raw)
+
     def _abort_hold(self, raw: str) -> list[SemanticEvent]:
         """Discard held events and re-emit the raw text as content."""
         self.state = self._held_prior_state
         self.tool_index = self._held_prior_tool_index
         self._recovered_tool_call = self._held_prior_state in self._TOOL_STATES
+        self._reset_args_state()
         self._clear_hold()
-        return self._emit_for_state(raw)
+        return self._emit_for_state_now(raw)
 
     def _clear_hold(self) -> None:
         self._hold_active = False
+        self._hold_until_invoke_end = False
         self._held_events = []
         self._held_raw = []
         self._held_name = []

@@ -48,6 +48,12 @@ class Transition:
     # recovery transitions whose trigger marker has no dedicated special
     # token, so prose quoting the marker is not misparsed as a tool call.
     validate_tool_name: bool = False
+    # Hold the entire recovered invoke until the closing marker. Used by
+    # DeepSeek V4 reasoning/content orphan recovery so a truncated
+    # ``invoke name="exec">`` cannot become an empty structured call.
+    provisional_tool_call: bool = False
+    # Commit a buffered provisional invoke at this transition.
+    commit_provisional_tool_call: bool = False
 
 
 @dataclass(frozen=True)
